@@ -1,0 +1,198 @@
+#!/bin/bash
+# Universal AR script - auto-detect firewall backend
+# Sentradata IR Team - 2026
+# Supports: add, delete, flush
+# Features:
+#   - Auto-detect firewall backend (HestiaCP/UFW/firewalld/iptables)
+#   - Cek agent_id dari alert - hanya block jika alert dari agent ini sendiri
+#   - Whitelist IP internal
+#   - Manual flush: /var/ossec/active-response/bin/auto-firewall-drop flush
+
+LOG="/var/ossec/logs/active-responses.log"
+WHITELIST=("127.0.0.1" "10.0." "10.10." "192.168.101." "103.56.235." "103.134.55.")
+CLIENT_KEYS="/var/ossec/etc/client.keys"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [auto-firewall-drop] $1" >> "$LOG"
+}
+
+is_whitelisted() {
+    local ip="$1"
+    for w in "${WHITELIST[@]}"; do
+        [[ "$ip" == "$w"* ]] && return 0
+    done
+    return 1
+}
+
+detect_backend() {
+    if [ -x "/usr/local/hestia/bin/v-add-firewall-ban" ]; then
+        echo "hestia"
+    elif command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        echo "ufw"
+    elif command -v firewall-cmd &>/dev/null && firewall-cmd --state 2>/dev/null | grep -q "running"; then
+        echo "firewalld"
+    else
+        echo "iptables"
+    fi
+}
+
+get_local_agent_id() {
+    # Ambil agent ID dari client.keys (format: ID NAME IP KEY)
+    if [ -f "$CLIENT_KEYS" ]; then
+        awk 'NR==1{print $1}' "$CLIENT_KEYS" 2>/dev/null
+    fi
+}
+
+flush_all() {
+    local backend=$1
+    log_msg "FLUSH all blocked IPs via $backend"
+    case "$backend" in
+        hestia)
+            grep "CHAIN='WAZUH'" /usr/local/hestia/data/firewall/banlist.conf 2>/dev/null | \
+              grep -oP "IP='[^']+'" | cut -d"'" -f2 | \
+              while read -r ip; do
+                /usr/local/hestia/bin/v-delete-firewall-ban "$ip" WAZUH 2>/dev/null
+              done
+            iptables -F fail2ban-WAZUH 2>/dev/null
+            log_msg "FLUSH done via HestiaCP"
+            ;;
+        ufw)
+            ufw status numbered 2>/dev/null | grep "DENY" | \
+              grep -oP '\d+\.\d+\.\d+\.\d+' | sort -u | \
+              while read -r ip; do
+                ufw delete deny from "$ip" to any 2>/dev/null
+              done
+            log_msg "FLUSH done via UFW"
+            ;;
+        firewalld)
+            firewall-cmd --list-rich-rules 2>/dev/null | grep "drop" | \
+              while read -r rule; do
+                firewall-cmd --remove-rich-rule="$rule" 2>/dev/null
+              done
+            log_msg "FLUSH done via firewalld"
+            ;;
+        iptables)
+            iptables-legacy -F INPUT 2>/dev/null
+            log_msg "FLUSH done via iptables"
+            ;;
+    esac
+}
+
+# Handle manual flush
+if [ "$1" = "flush" ]; then
+    BACKEND=$(detect_backend)
+    log_msg "Manual flush requested"
+    flush_all "$BACKEND"
+    exit 0
+fi
+
+# Baca INPUT dari STDIN
+read -r INPUT
+
+# Parse action
+ACTION=$(echo "$INPUT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print(d.get('command',''))
+" 2>/dev/null)
+
+# Parse source IP
+IP=$(echo "$INPUT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print(d.get('parameters',{}).get('alert',{}).get('data',{}).get('srcip',''))
+" 2>/dev/null)
+
+if [ -z "$IP" ] || [ "$IP" = "None" ]; then
+    IP=$(echo "$INPUT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print(d.get('parameters',{}).get('alert',{}).get('data',{}).get('src_ip',''))
+" 2>/dev/null)
+fi
+
+# Parse alert agent_id
+ALERT_AGENT_ID=$(echo "$INPUT" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print(d.get('parameters',{}).get('alert',{}).get('agent',{}).get('id',''))
+" 2>/dev/null)
+
+log_msg "action=$ACTION ip=$IP alert_agent=$ALERT_AGENT_ID"
+
+# Validasi IP
+[ -z "$IP" ] || [ "$IP" = "None" ] || [ "$IP" = "" ] && { log_msg "ERROR: IP kosong"; exit 1; }
+
+# Cek whitelist
+is_whitelisted "$IP" && { log_msg "WHITELIST $IP — skip"; exit 0; }
+
+# Cek apakah alert berasal dari agent ini sendiri
+LOCAL_AGENT_ID=$(get_local_agent_id)
+
+if [ -n "$ALERT_AGENT_ID" ] && [ -n "$LOCAL_AGENT_ID" ]; then
+    # Normalize: hilangkan leading zeros untuk perbandingan
+    ALERT_ID_NORM=$(echo "$ALERT_AGENT_ID" | sed 's/^0*//')
+    LOCAL_ID_NORM=$(echo "$LOCAL_AGENT_ID" | sed 's/^0*//')
+
+    if [ "$ALERT_ID_NORM" != "$LOCAL_ID_NORM" ]; then
+        log_msg "SKIP — alert dari agent $ALERT_AGENT_ID, lokal $LOCAL_AGENT_ID"
+        exit 0
+    fi
+fi
+
+# Detect firewall backend
+BACKEND=$(detect_backend)
+log_msg "backend=$BACKEND"
+
+case "$ACTION" in
+    add)
+        case "$BACKEND" in
+            hestia)
+                /usr/local/hestia/bin/v-add-firewall-ban "$IP" WAZUH 2>/dev/null
+                log_msg "BLOCK $IP via HestiaCP"
+                ;;
+            ufw)
+                if ufw status | grep -q "DENY.*$IP\|$IP.*DENY"; then
+                    log_msg "ALREADY BLOCKED $IP via UFW — skip"
+                else
+                    ufw insert 1 deny from "$IP" to any 2>/dev/null
+                    log_msg "BLOCK $IP via UFW"
+                fi
+                ;;
+            firewalld)
+                firewall-cmd --add-rich-rule="rule family='ipv4' source address='$IP' drop" 2>/dev/null
+                log_msg "BLOCK $IP via firewalld"
+                ;;
+            iptables)
+                iptables-legacy -C INPUT -s "$IP" -j DROP 2>/dev/null || \
+                    iptables-legacy -I INPUT 1 -s "$IP" -j DROP 2>/dev/null
+                log_msg "BLOCK $IP via iptables"
+                ;;
+        esac
+        ;;
+    delete)
+        case "$BACKEND" in
+            hestia)
+                /usr/local/hestia/bin/v-delete-firewall-ban "$IP" WAZUH 2>/dev/null
+                log_msg "UNBLOCK $IP via HestiaCP"
+                ;;
+            ufw)
+                ufw delete deny from "$IP" to any 2>/dev/null
+                log_msg "UNBLOCK $IP via UFW"
+                ;;
+            firewalld)
+                firewall-cmd --remove-rich-rule="rule family='ipv4' source address='$IP' drop" 2>/dev/null
+                log_msg "UNBLOCK $IP via firewalld"
+                ;;
+            iptables)
+                iptables-legacy -D INPUT -s "$IP" -j DROP 2>/dev/null
+                log_msg "UNBLOCK $IP via iptables"
+                ;;
+        esac
+        ;;
+    *)
+        log_msg "ERROR: action tidak dikenal: $ACTION"
+        exit 1
+        ;;
+esac
+exit 0
